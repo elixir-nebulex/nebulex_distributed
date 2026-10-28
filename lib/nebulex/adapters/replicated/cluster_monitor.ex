@@ -10,7 +10,7 @@ defmodule Nebulex.Adapters.Replicated.ClusterMonitor do
   alias Nebulex.Telemetry
 
   # State
-  defstruct [:adapter_meta, :pg_group, :pg_ref, :cluster_nodes]
+  defstruct [:adapter_meta, :pg_group, :pg_ref, :cluster_nodes, :task_supervisor]
 
   ## API
 
@@ -19,6 +19,12 @@ defmodule Nebulex.Adapters.Replicated.ClusterMonitor do
     name = camelize_and_concat([name, ClusterMonitor])
 
     GenServer.start_link(__MODULE__, adapter_meta, name: name)
+  end
+
+  @doc false
+  @spec task_supervisor_name(map()) :: atom()
+  def task_supervisor_name(%{name: name}) do
+    camelize_and_concat([name, "BootstrapTasks"])
   end
 
   ## GenServer Callbacks
@@ -38,7 +44,8 @@ defmodule Nebulex.Adapters.Replicated.ClusterMonitor do
       adapter_meta: adapter_meta,
       pg_group: pg_group,
       pg_ref: pg_ref,
-      cluster_nodes: MapSet.new([node()])
+      cluster_nodes: MapSet.new([node()]),
+      task_supervisor: task_supervisor_name(adapter_meta)
     }
 
     {:ok, state, {:continue, :post_join}}
@@ -65,7 +72,8 @@ defmodule Nebulex.Adapters.Replicated.ClusterMonitor do
           pg_ref: pg_ref,
           pg_group: pg_group,
           adapter_meta: adapter_meta,
-          cluster_nodes: cluster_nodes
+          cluster_nodes: cluster_nodes,
+          task_supervisor: task_supervisor
         } = state
       ) do
     # Calculate the difference between the new nodes and the cluster nodes
@@ -81,7 +89,7 @@ defmodule Nebulex.Adapters.Replicated.ClusterMonitor do
     # push) and a stale view elects extra pushers; `:pg` converges as soon as
     # the connection is up.
     if MapSet.size(new_nodes) > 0 and leader?(pusher_candidates(pg_group, new_nodes)) do
-      Enum.each(new_nodes, &safe_push(&1, adapter_meta))
+      start_pushes(task_supervisor, new_nodes, adapter_meta)
     end
 
     # The view is updated regardless of what the pushes do, so a failing push
@@ -149,18 +157,27 @@ defmodule Nebulex.Adapters.Replicated.ClusterMonitor do
   # gaps.
   defp leader?(candidates), do: node() == Enum.min(candidates)
 
-  # Pushes run one after another in this process. A failing push (the target
-  # raising mid-bootstrap, a dropped connection, a timeout) has already been
-  # reported by the `:bootstrap` telemetry span's `:exception` event, so it is
-  # dropped here and the remaining joiners are still pushed to.
-  defp safe_push(new_node, adapter_meta) do
-    _ = push_to_new_node(new_node, adapter_meta)
+  # The pushes for a join batch run in a supervised task, one target at a
+  # time, so this process never blocks on them and the pusher streams its
+  # cache to one node at a time, as it did when the pushes ran inline.
+  defp start_pushes(task_supervisor, new_nodes, adapter_meta) do
+    _ =
+      Task.Supervisor.start_child(task_supervisor, fn ->
+        Enum.each(new_nodes, &push_isolated(task_supervisor, &1, adapter_meta))
+      end)
 
     :ok
-  rescue
-    _error -> :ok
-  catch
-    :exit, _reason -> :ok
+  end
+
+  # Each target gets its own unlinked task, awaited before the next one, so a
+  # failure (the target raising mid-bootstrap, a dropped connection, a
+  # timeout) is logged by the task and reported through the `:bootstrap`
+  # telemetry span's `:exception` event without stopping the pushes to the
+  # other joiners in the batch.
+  defp push_isolated(task_supervisor, new_node, adapter_meta) do
+    task_supervisor
+    |> Task.Supervisor.async_nolink(fn -> push_to_new_node(new_node, adapter_meta) end)
+    |> Task.yield(:infinity)
   end
 
   defp maybe_reset_gc_interval(%{cache: cache} = adapter_meta, cluster_nodes) do
