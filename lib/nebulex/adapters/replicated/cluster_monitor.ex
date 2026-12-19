@@ -77,9 +77,8 @@ defmodule Nebulex.Adapters.Replicated.ClusterMonitor do
 
     # The pusher is elected among the nodes `:pg` knows right now, minus the
     # joiners, rather than from this process's view. The view can lag behind
-    # `:pg` (events still queued, or an earlier join batch lost to a failed
-    # push) and a stale view elects extra pushers; `:pg` converges as soon as
-    # the connection is up.
+    # `:pg` while events are still queued, and a stale view elects extra
+    # pushers; `:pg` converges as soon as the connection is up.
     if MapSet.size(new_nodes) > 0 and leader?(pusher_candidates(pg_group, new_nodes)) do
       Enum.each(new_nodes, &safe_push(&1, adapter_meta))
     end
@@ -149,10 +148,12 @@ defmodule Nebulex.Adapters.Replicated.ClusterMonitor do
   # gaps.
   defp leader?(candidates), do: node() == Enum.min(candidates)
 
-  # Pushes run one after another in this process. A failing push (the target
-  # raising mid-bootstrap, a dropped connection, a timeout) has already been
-  # reported by the `:bootstrap` telemetry span's `:exception` event, so it is
-  # dropped here and the remaining joiners are still pushed to.
+  # Pushes run one after another in this process. A push that raises (the
+  # target raising mid-bootstrap) or exits (a primary storage whose stream
+  # calls a process that is gone) has already been reported by the
+  # `:bootstrap` span's `:exception` event, so it is dropped here and the
+  # remaining joiners are still pushed to. A dropped connection or a timeout
+  # does not get here: `RPC.call/5` returns those as errors.
   defp safe_push(new_node, adapter_meta) do
     _ = push_to_new_node(new_node, adapter_meta)
 
